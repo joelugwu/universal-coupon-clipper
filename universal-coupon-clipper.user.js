@@ -45,7 +45,8 @@
     confirmed: 0,
     status: "Ready",
     phase: "idle",
-    lastTab: ""
+    lastTab: "",
+    lastViewCount: -1
   };
 
   function getCoupons() {
@@ -105,6 +106,7 @@
 
   // CVS request monitoring.
   let restoreMonitor = () => {};
+  let monitorInstalled = false;
 
   function installMonitor() {
     if (!isCVS) return;
@@ -113,7 +115,7 @@
     const originalOpen = XMLHttpRequest.prototype.open;
     const originalSend = XMLHttpRequest.prototype.send;
 
-    window.fetch = function (...args) {
+    const wrappedFetch = function (...args) {
       const url = String(args[0]?.url || args[0] || "");
 
       return originalFetch.apply(this, args).then(response => {
@@ -124,12 +126,12 @@
       });
     };
 
-    XMLHttpRequest.prototype.open = function(method, url, ...args) {
+    const wrappedOpen = function(method, url, ...args) {
       this._uccCouponRequest = String(url).includes(config.endpoint);
       return originalOpen.call(this, method, url, ...args);
     };
 
-    XMLHttpRequest.prototype.send = function(...args) {
+    const wrappedSend = function(...args) {
       if (this._uccCouponRequest) {
         this.addEventListener("loadend", () => {
           if (this.status === 403) state.serverError = true;
@@ -138,10 +140,14 @@
       return originalSend.apply(this, args);
     };
 
+    window.fetch = wrappedFetch;
+    XMLHttpRequest.prototype.open = wrappedOpen;
+    XMLHttpRequest.prototype.send = wrappedSend;
     restoreMonitor = () => {
-      window.fetch = originalFetch;
-      XMLHttpRequest.prototype.open = originalOpen;
-      XMLHttpRequest.prototype.send = originalSend;
+      if (window.fetch === wrappedFetch) window.fetch = originalFetch;
+      if (XMLHttpRequest.prototype.open === wrappedOpen) XMLHttpRequest.prototype.open = originalOpen;
+      if (XMLHttpRequest.prototype.send === wrappedSend) XMLHttpRequest.prototype.send = originalSend;
+      monitorInstalled = false;
       restoreMonitor = () => {};
     };
   }
@@ -169,7 +175,7 @@
     <div style="display:flex;align-items:flex-start;
       justify-content:space-between;gap:12px">
       <div style="font-size:18px;font-weight:bold">
-        Universal Coupon Clipper v1.4.4
+        Universal Coupon Clipper v1.4.5
       </div>
       <button id="ucc-close" type="button"
         aria-label="Close Coupon Clipper"
@@ -186,7 +192,7 @@
     <div style="line-height:1.8;margin-top:12px">
       <div>Initial: <b id="ucc-initial">0</b></div>
       <div>Attempts: <b id="ucc-attempts">0</b></div>
-      <div>Confirmed: <b id="ucc-confirmed">0</b></div>
+      <div>UI confirmed: <b id="ucc-confirmed">0</b></div>
       <div>Remaining: <b id="ucc-remaining">0</b></div>
       <div id="ucc-clipped-row">
         BJ's clipped total: <b id="ucc-clipped">--</b>
@@ -416,65 +422,68 @@
   // CVS lazy-loading scan.
   async function scanCVS() {
     state.phase = "scanning";
-
     const started = performance.now();
     const originalY = window.scrollY;
+    const root = document.scrollingElement || document.documentElement;
+    const seen = new Set();
     let stable = 0;
-    let previousHeight = 0;
-    let previousCount = -1;
-
+    let lastHeight = -1;
+    let lastPosition = -1;
+    let lastSeen = -1;
+    const collect = () => {
+      // Keep DOM references for this scan only. A removed coupon is
+      // still counted as discovered, even if the list is virtualized.
+      for (const el of getCoupons()) seen.add(el);
+    };
     try {
+      window.scrollTo(0, 0);
+      await sleep(350);
       while (!state.stopped && performance.now() - started < 90000) {
         await waitIfPaused();
         if (state.stopped) return false;
-
-        state.status = "Scanning CVS... " + getCoupons().length + " found";
+        if (hasError()) {
+          state.status = "Site error - scan stopped";
+          return false;
+        }
+        collect();
+        state.status = "Scanning CVS... " + seen.size + " discovered";
         update();
-
-        const root =
-          document.scrollingElement || document.documentElement;
+        const step = Math.max(300, Math.floor(window.innerHeight * 0.75));
+        const next = Math.min(root.scrollHeight, window.scrollY + step);
+        window.scrollTo(0, next);
+        await sleep(650);
+        collect();
         const height = root.scrollHeight;
-        const count = getCoupons().length;
-
-        window.scrollTo({ top: height, behavior: "instant" });
-        await sleep(900);
-
-        const newHeight = root.scrollHeight;
-        const newCount = getCoupons().length;
-        const atBottom =
-          window.scrollY + window.innerHeight >= newHeight - 10;
-
-        if (
-          atBottom &&
-          newHeight === height &&
-          newCount === count &&
-          newHeight === previousHeight &&
-          newCount === previousCount
-        ) {
+        const position = window.scrollY;
+        const bottom = position + window.innerHeight >= height - 12;
+        if (bottom && height === lastHeight &&
+            position === lastPosition && seen.size === lastSeen) {
           stable++;
         } else {
           stable = 0;
         }
-
-        previousHeight = newHeight;
-        previousCount = newCount;
-
+        lastHeight = height;
+        lastPosition = position;
+        lastSeen = seen.size;
         if (stable >= 4) {
-          console.log("[UCC] CVS scan complete:", newCount);
+          // Do not claim completeness if virtualized items vanished:
+          // the clipping engine only handles currently mounted items.
+          if (seen.size > getCoupons().length) {
+            state.status = "Virtualized coupons detected - inspect manually";
+            console.warn("[UCC] Scan saw coupons no longer in DOM; stopping safely.");
+            return false;
+          }
+          console.log("[UCC] CVS scan complete:", seen.size);
           return true;
         }
       }
-
       if (!state.stopped) {
         state.status = "Scan timeout - stopped";
         console.warn("[UCC] CVS scan did not stabilize.");
       }
-
       return false;
     } finally {
-      if (!state.destroyed) {
-        window.scrollTo({ top: originalY, behavior: "instant" });
-      }
+      if (!state.destroyed) window.scrollTo(0, originalY);
     }
   }
 
@@ -547,6 +556,11 @@
 
         coupon.scrollIntoView({ block: "center" });
         if (state.stopped || state.paused) continue;
+        if (isBJS && bjsTabs().active !== "Available") {
+          state.status = "BJ's tab changed - stopped";
+          break;
+        }
+        if (!coupon.isConnected) continue;
 
         coupon.click();
         state.attempts++;
@@ -585,7 +599,7 @@
 
         state.confirmed += isCVS
           ? 1
-          : before - getCoupons().length;
+          : Math.max(0, before - getCoupons().length);
 
         state.status = "Running";
         update();
@@ -619,7 +633,7 @@
 
       update();
 
-      console.log("===== UCC v1.4.4 REPORT =====");
+      console.log("===== UCC v1.4.5 REPORT =====");
       console.log("Retailer:", config.name);
       console.log("Attempts:", state.attempts);
       console.log("UI confirmations:", state.confirmed);
